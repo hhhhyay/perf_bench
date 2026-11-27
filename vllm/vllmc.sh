@@ -1013,6 +1013,12 @@ def parse_summary_from_log(log_path):
         "peak_output_token_throughput": "peak_output_throughput",
         "peak_concurrent_requests": "peak_concurrency",
         "mean_e2el_ms": "mean_e2e_latency_ms",
+        # vLLM bench serve 投机解码段打印的是 "Acceptance length: x.xx"
+        "acceptance_length": "accept_length",
+        "mean_acceptance_length": "accept_length",
+        # "Acceptance rate (%)" 归一化后为 acceptance_rate_percent
+        "acceptance_rate_percent": "acceptance_rate",
+        "acceptance_rate_pct": "acceptance_rate",
     }
     known_prefixes = (
         "successful_requests", "failed_requests", "completed", "benchmark_duration", "duration_s",
@@ -1020,7 +1026,8 @@ def parse_summary_from_log(log_path):
         "output_token", "total_token", "peak_output", "peak_concurrency",
         "peak_concurrent",
         "concurrency", "max_", "mean_", "median_", "p50_", "p75_", "p90_",
-        "p95_", "p99_", "p999_", "max_", "accept_length", "request_rate",
+        "p95_", "p99_", "p999_", "max_", "accept_length", "acceptance_length",
+        "acceptance_rate", "request_rate",
     )
     for raw_line in lines:
         line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw_line).strip()
@@ -1100,6 +1107,9 @@ def normalize_row(row, log_path=None):
     )
     row["accept_length"] = first_present(
         row, "accept_length", "mean_acceptance_length", "accept_len"
+    )
+    row["acceptance_rate"] = first_present(
+        row, "acceptance_rate", "acceptance_rate_percent", "acceptance_rate_pct"
     )
 
     # log 里的 P50/P95/P99 先补进 row
@@ -1269,6 +1279,7 @@ preferred = [
     "p95_itl_ms",
     "p99_itl_ms",
     "accept_length",
+    "acceptance_rate",
     "mean_e2e_latency_ms",
     "cache_mode",
     "cache_salt",
