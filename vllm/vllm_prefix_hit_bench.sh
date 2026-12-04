@@ -12,6 +12,12 @@
 #     --case '16k,1k,90,mean_ttft_ms,3|5,mean_tpot_ms,30' \
 #     --case '32k,1,80,mean_ttft_ms,5,mean_tpot_ms,50' --plot
 #   bash vllm/vllm_prefix_hit_bench.sh --case '4k,512,90' --dry-run
+#
+# 并发 (case 第 8 字段, --max-concurrency):
+#   --case '64k,1,90,,,,,4'      固定 4
+#   --case '64k,1,90,,,,,4|6|8'  列表, 逐个跑, case_name 会带 _c4/_c6/_c8 后缀
+#   留空则继承 VLLM_MAX_CONCURRENCY; 两者都空时 vllm bench 不设上限,
+#   request_rate=inf 会让 num_prompts 个请求一次性并发, 长上下文要先算 KV 余量。
 # ============================================================
 
 set -uo pipefail
@@ -367,20 +373,17 @@ mkdir -p "${log_dir}"
 write_run_metadata
 detect_block_size
 
-for raw in "${CASES[@]}"; do
-  parse_case "${raw}"
-  log "CASE=${CASE_ID} in=${CASE_INPUT_LEN} out=${CASE_OUTPUT_LEN} hit=${CASE_HIT_PCT}%"
-
+run_case_body() {
   if ! set_case_config "${VLLM_NUM_PROMPTS}"; then
     die "case ${CASE_ID} 参数不可达"
   fi
-  log "prefix=${CASE_PREFIX_LEN} context=${CASE_CONTEXT_LEN} N=${CASE_NUM_PROMPTS} theory_hit=${CASE_THEORY_HIT}%"
+  log "prefix=${CASE_PREFIX_LEN} context=${CASE_CONTEXT_LEN} N=${CASE_NUM_PROMPTS} theory_hit=${CASE_THEORY_HIT}% conc=${CASE_CONCURRENCY:-unlimited}"
 
   if (( dry_run )); then
     echo "---- dry-run case ${CASE_ID} ----"
     echo "PREFIX_LEN=${CASE_PREFIX_LEN} CONTEXT_LEN=${CASE_CONTEXT_LEN} TOTAL=$((CASE_PREFIX_LEN+CASE_CONTEXT_LEN))"
     run_trial inf baseline
-    continue
+    return 0
   fi
 
   # baseline (inf)
@@ -426,6 +429,33 @@ for raw in "${CASES[@]}"; do
       trial_meets_sla "${log_dir}/${CASE_ID}__p${CASE_NUM_PROMPTS}__rate_$(sanitize_slug "${rate}").log" && break
     fi
   done
+  return 0
+}
+
+for raw in "${CASES[@]}"; do
+  parse_case "${raw}"
+  log "CASE=${CASE_ID} in=${CASE_INPUT_LEN} out=${CASE_OUTPUT_LEN} hit=${CASE_HIT_PCT}%"
+
+  case_id_base="${CASE_ID}"
+  conc_list=()
+  if [[ -z "${CASE_CONCURRENCY}" ]]; then
+    conc_list=("")
+  elif [[ "${CASE_CONCURRENCY}" == *"|"* ]]; then
+    IFS='|' read -r -a conc_list <<< "${CASE_CONCURRENCY}"
+  else
+    conc_list=("${CASE_CONCURRENCY}")
+  fi
+
+  for conc in "${conc_list[@]}"; do
+    CASE_CONCURRENCY="${conc}"
+    if [[ -n "${conc}" && ${#conc_list[@]} -gt 1 ]]; then
+      CASE_ID="${case_id_base}_c${conc}"
+    else
+      CASE_ID="${case_id_base}"
+    fi
+    run_case_body
+  done
+  CASE_ID="${case_id_base}"
 done
 
 refresh_summary
