@@ -27,6 +27,21 @@ class SharedMetricsTest(unittest.TestCase):
         self.assertEqual(row["p99_ttft_ms"], 200.0)
         self.assertEqual(row["mean_e2e_latency_ms"], 160.0)
 
+    def test_accept_length_and_rate_are_extracted(self):
+        row = normalize_row(parse_summary_from_log(FIXTURE), FIXTURE)
+        self.assertEqual(row["accept_length"], 3.22)
+        self.assertEqual(row["acceptance_rate"], 74.14)
+
+    def test_accept_fields_alias_variants(self):
+        row = normalize_row(
+            {
+                "mean_acceptance_length": 2.5,
+                "acceptance_rate_pct": 62.3,
+            }
+        )
+        self.assertEqual(row["accept_length"], 2.5)
+        self.assertEqual(row["acceptance_rate"], 62.3)
+
     def test_single_request_percentiles_fall_back_to_mean(self):
         row = normalize_row(
             {

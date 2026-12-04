@@ -71,6 +71,7 @@ PREFILL_TRIAL_FIELDS = [
     "p999_itl_ms",
     "max_itl_ms",
     "accept_length",
+    "acceptance_rate",
     "mean_e2e_latency_ms",
     "p50_e2e_latency_ms",
     "p75_e2e_latency_ms",
@@ -114,6 +115,7 @@ PREFILL_SUMMARY_FIELDS = [
     "p95_itl_ms",
     "p99_itl_ms",
     "accept_length",
+    "acceptance_rate",
     "mean_e2e_latency_ms",
     "p95_e2e_latency_ms",
     "p99_e2e_latency_ms",
@@ -269,6 +271,12 @@ def parse_summary_text(text: str) -> dict[str, Any]:
         "peak_output_token_throughput": "peak_output_throughput",
         "peak_concurrent_requests": "peak_concurrency",
         "mean_e2el_ms": "mean_e2e_latency_ms",
+        # vLLM bench serve 投机解码段打印 "Acceptance length: x.xx"
+        "acceptance_length": "accept_length",
+        "mean_acceptance_length": "accept_length",
+        # "Acceptance rate (%)" 归一化后为 acceptance_rate_percent
+        "acceptance_rate_percent": "acceptance_rate",
+        "acceptance_rate_pct": "acceptance_rate",
     }
     known_prefixes = (
         "successful_requests",
@@ -297,7 +305,7 @@ def parse_summary_text(text: str) -> dict[str, Any]:
         "p95_",
         "p99_",
         "p999_",
-        "accept_length",
+        "accept_length", "acceptance_length", "acceptance_rate",
     )
     result: dict[str, Any] = {}
     for raw_line in text.splitlines():
@@ -383,6 +391,9 @@ def normalize_row(row: dict[str, Any], log_path: Path | None = None) -> dict[str
     )
     row["accept_length"] = first_present(
         row, "accept_length", "mean_acceptance_length", "accept_len"
+    )
+    row["acceptance_rate"] = first_present(
+        row, "acceptance_rate", "acceptance_rate_percent", "acceptance_rate_pct"
     )
     if log_path is not None:
         for key, value in parse_percentiles_from_log(log_path).items():
