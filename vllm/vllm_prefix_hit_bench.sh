@@ -434,5 +434,13 @@ if (( plot_requested )) && (( ! dry_run )); then
   [[ -f "${SUMMARY_PY}" ]] && "${PYTHON_BIN}" "${PLOT_PY}" "${summary_tsv}" "${out_dir}" "${plot_cell}" 2>/dev/null || true
 fi
 
+# 结果直接打到终端, 方便直接复制/贴报告; RESULT_CAT=0 可关闭。
+if [[ "${RESULT_CAT:-1}" == "1" && -s "${summary_tsv}" ]]; then
+  echo
+  echo "==================== ${summary_tsv##*/} ===================="
+  cat "${summary_tsv}"
+  echo "====================================================="
+fi
+
 log "完成: ${out_dir}"
 exit "${run_failure}"

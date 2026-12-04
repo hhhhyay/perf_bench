@@ -1738,3 +1738,11 @@ done
 echo
 echo "全部 Benchmark 执行结束"
 echo "CSV: ${out_dir}/sum_all.csv"
+
+# 结果直接打到终端, 方便直接复制/贴报告; RESULT_CAT=0 可关闭。
+if [[ "${RESULT_CAT:-1}" == "1" && -s "${out_dir}/sum_all.csv" ]]; then
+  echo
+  echo "==================== sum_all.csv ===================="
+  cat "${out_dir}/sum_all.csv"
+  echo "====================================================="
+fi

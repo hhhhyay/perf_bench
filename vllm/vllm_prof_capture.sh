@@ -423,6 +423,14 @@ run_analyze() {
     "${dcmd[@]}" || warn "prof_dashboard 失败 (md 不受影响)"
   fi
   log "完成: ${dir}/prof_summary.md  ${dir}/prof_dashboard.html"
+
+  # 结果直接打到终端, 方便直接复制/贴报告; RESULT_CAT=0 可关闭。
+  if [[ "${RESULT_CAT:-1}" == "1" && -s "${dir}/prof_summary.md" ]]; then
+    echo
+    echo "==================== prof_summary.md ===================="
+    cat "${dir}/prof_summary.md"
+    echo "========================================================="
+  fi
 }
 
 # 把 vLLM result JSON 转成 dashboard 认识的 driver.jsonl

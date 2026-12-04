@@ -183,6 +183,17 @@ run_bench() {
     echo "---- ${log_file} ----"
     grep -E "Successful requests|Benchmark duration|Request throughput|Mean TTFT|Mean TPOT|Mean E2EL" "${log_file}"
   done
+  # 结果直接打到终端, 方便直接复制/贴报告; RESULT_CAT=0 可关闭。
+  if [[ "${RESULT_CAT:-1}" == "1" ]]; then
+    local f
+    for f in "${OUT_DIR}"/*.summary; do
+      [[ -s "$f" ]] || continue
+      echo
+      echo "==================== ${f##*/} ===================="
+      cat "$f"
+      echo "====================================================="
+    done
+  fi
   log "完成: ${OUT_DIR}"
 }
 
