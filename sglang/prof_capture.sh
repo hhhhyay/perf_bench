@@ -52,6 +52,7 @@
 #   --dry-run               只打印将要执行的命令
 #
 # 环境变量: BASE_URL MODEL PYTHON_BIN SEED PREFIX_SEED FAKE_PREFILL FLUSH_CACHE PERF_FIRST
+#            PROF_POLL_SEC 负载就绪轮询间隔秒(可小数; prefill 默认 0.5, decode 默认 2)
 # 说明: 分析需要能读到 output_dir (客户端与服务端共享挂载时直接可读;
 #       否则请把目录拷回客户端后执行 python3 sglang/prof_analyze.py <dir>)。
 # ============================================================
@@ -274,27 +275,30 @@ fi
 log "期望 trace 文件数: $EXPECT_RANKS"
 
 # ---- 2. 起后台负载 ----
-# 读取服务端当前并发请求数: 优先 /v1/loads 的 num_running_reqs 之和,
-# 回退 /metrics 的 sglang:num_running_reqs; 两者都不可用时输出空串。
+# 读取服务端当前并发请求数: /v1/loads 的 num_running_reqs 之和 与 /metrics 的
+# sglang:num_running_reqs 取较大值。实测某些版本 /v1/loads 返回 JSON 但字段恒为 0,
+# 旧逻辑会因为优先命中 JSON 而不回退 /metrics, 导致 prefill out=1 短窗口被误判为空闲。
 probe_running() {
-  local body
+  local body loads_n=0 metrics_n=0
   body=$(curl -s --max-time 3 "$BASE_URL/v1/loads" 2>/dev/null)
   case "$body" in
     \{*)
-      printf '%s' "$body" | "$PYTHON_BIN" -c '
+      loads_n=$(printf '%s' "$body" | "$PYTHON_BIN" -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
     print(sum(int(x.get("num_running_reqs") or 0) for x in (d.get("loads") or [])))
 except Exception:
-    pass
-' 2>/dev/null
-      return 0 ;;
+    print(0)
+' 2>/dev/null)
+      ;;
   esac
+  loads_n="${loads_n:-0}"
+
   body=$(curl -s --max-time 3 "$BASE_URL/metrics" 2>/dev/null)
   case "$body" in
     *sglang:num_running_reqs*)
-      printf '%s\n' "$body" | "$PYTHON_BIN" -c '
+      metrics_n=$(printf '%s\n' "$body" | "$PYTHON_BIN" -c '
 import sys
 tot = 0.0
 for line in sys.stdin:
@@ -304,10 +308,22 @@ for line in sys.stdin:
         except Exception:
             pass
 print(int(tot))
-' 2>/dev/null
-      return 0 ;;
+' 2>/dev/null)
+      ;;
   esac
-  return 0
+  metrics_n="${metrics_n:-0}"
+
+  "$PYTHON_BIN" - "$loads_n" "$metrics_n" <<'PY'
+import sys
+
+def to_int(x):
+    try:
+        return int(float(x))
+    except Exception:
+        return 0
+
+print(max(to_int(sys.argv[1]), to_int(sys.argv[2])))
+PY
 }
 
 driver_log="$LOCAL_DIR/driver.log"
@@ -409,9 +425,11 @@ else
   start_driver
 fi
 
-# 等到真实负载跑起来: num_running_reqs 达到 --load-need 且连续 3 次采样(约 6s)
-# 保持, 才算稳定。避免"驱动还在 import 模型栈"时就发 /start_profile 抓到空闲步。
-POLL_SEC=2
+# 等到真实负载跑起来: num_running_reqs 达到 --load-need 且连续 3 次采样保持,
+# 才算稳定。避免"驱动还在 import 模型栈"时就发 /start_profile 抓到空闲步。
+# prefill out=1 的请求驻留时间很短, 默认用 0.5s 采样; decode 保持 2s。
+POLL_SEC="${PROF_POLL_SEC:-}"
+[[ -n "$POLL_SEC" ]] || { if [[ "$MODE" == "prefill" ]]; then POLL_SEC=0.5; else POLL_SEC=2; fi; }
 wait_load_ready() {
   local base="$1" need="$2"
   # 目标只取 need: 起压前若已有别人的/上一轮的请求在跑, base+need 往往永远达不到
@@ -419,7 +437,7 @@ wait_load_ready() {
   local target="$need"
   local deadline=$(( $(date +%s) + READY_TIMEOUT ))
   local cur="" hits=0
-  log "等待负载就绪: num_running_reqs 需 ≥ $target (起压前基线 $base)"
+  log "等待负载就绪: num_running_reqs 需 ≥ $target (起压前基线 $base, 轮询 ${POLL_SEC}s)"
   while (( $(date +%s) < deadline )); do
     if [[ -n "$driver_pid" ]] && ! kill -0 "$driver_pid" 2>/dev/null; then
       warn "驱动负载已退出, 未达到就绪条件 (见 $driver_log)"
@@ -467,7 +485,7 @@ if (( NO_DRIVER )); then
 else
   if ! wait_load_ready "$base_running" "$LOAD_NEED"; then
     if [[ -n "$driver_pid" ]] && kill -0 "$driver_pid" 2>/dev/null; then
-      die "负载未达到就绪条件 (num_running_reqs 增量 < $LOAD_NEED) 且进程仍在跑, 见 $driver_log; 可加大 --ready-timeout 或用 --no-driver"
+      die "负载未达到就绪条件 (num_running_reqs < $LOAD_NEED) 且进程仍在跑, 见 $driver_log; 可加大 --ready-timeout, 降低 --load-need, 或用 --no-driver"
     fi
     warn "驱动负载已退出, 重新拉起一次 (见 $driver_log)"
     start_driver
