@@ -1,2 +1,8 @@
 __pycache__/
 *.pyc
+
+# 测试产物 (CSV/日志/报告), 只留脚本与文档
+all_result/
+outputs/
+_transfer_tmp/
+.workbuddy/
