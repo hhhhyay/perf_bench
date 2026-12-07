@@ -120,7 +120,7 @@ def categorize(name):
         return "deep_ep 通信"
     if "sparse_attn" in n or "mla" in n or "attn" in n or "attention" in n or "fmha" in n:
         return "Attention (decode)" if ("mla" in n or "headshare" in n or "decode" in n) else "Attention"
-    if "cijk" in n or "gemm" in n:
+    if "cijk" in n or "gemm" in n or "nvjet" in n or "cublaslt" in n:
         return "Dense GEMM"
     if "memcpy" in n or "memset" in n:
         return "Memcpy/Memset"

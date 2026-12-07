@@ -20,7 +20,10 @@
 #   --mode prefill|decode   必填。决定默认 case/步数/预热等待
 #   --case IN,OUT,HIT       默认 prefill: 4096,1,0   decode: 4096,1024,0
 #                           IN 支持 k/K/m/M 后缀; HIT=prefix cache 命中率(0-100)
-#   --bs N                  decode 并发 (--max-concurrency), 默认 32; prefill 忽略
+#   --bs N                  decode 全局并发 (--max-concurrency), 默认 32; prefill 忽略
+#   --per-dp-bs N           decode 每 DP 并发; 自动读 /server_info 的 dp_size,
+#                           换算 --max-concurrency = N × DP_SIZE, --load-need 同步;
+#                           与 --bs 互斥 (传了 --per-dp-bs 就以它为准)
 #   --num-steps N           抓取步数, 默认 prefill 5 / decode 10
 #   --start-step N          对应 /start_profile 的 start_step, 默认 5
 #   --activities A,B        profiler activities, 默认 CPU,GPU (可选 MEM/RPD/CUDA_PROFILER)
@@ -43,6 +46,11 @@
 #   --flush-cache           每次驱动启动前 POST /flush_cache 清空 radix/prefix cache
 #                           (SEED 固定时重复跑同一批随机 prompt 会命中上一轮 cache,
 #                            造成第二轮吞吐虚高), 性能基准轮和抓取轮各清一次。
+#   --compare-with DIR      抓完自动与 DIR (通常是另一个节点的 prof 目录) 对比,
+#                           产出 prof_compare.md / .csv / .html; DIR 需含
+#                           prof_analyze.py 产出的 prof_kernels.csv 等文件。
+#   --compare-base-label S  对比报告中基线目录的显示名, 默认取目录名
+#   --compare-target-label S 对比报告中本轮的显示名, 默认取 hostname
 #   --perf-first            抓 prof 前先完整跑一遍同样的驱动负载作为客户端性能基准
 #                           (结果在 <local>/perf_pass/), 再清 cache 进入抓取轮;
 #                           对账关系: 客户端 Mean TPOT ≈ prof 每步耗时 / accept_length。
@@ -53,6 +61,7 @@
 #
 # 环境变量: BASE_URL MODEL PYTHON_BIN SEED PREFIX_SEED FAKE_PREFILL FLUSH_CACHE PERF_FIRST
 #            PROF_POLL_SEC 负载就绪轮询间隔秒(可小数; prefill 默认 0.5, decode 默认 2)
+#            DP_SIZE 手动力学 /server_info 探测不到 dp_size 时, 供 --per-dp-bs 回退
 # 说明: 分析需要能读到 output_dir (客户端与服务端共享挂载时直接可读;
 #       否则请把目录拷回客户端后执行 python3 sglang/prof_analyze.py <dir>)。
 # ============================================================
@@ -71,6 +80,11 @@ PREFIX_SEED="${PREFIX_SEED:-$SEED}"
 MODE=""
 CASE=""
 BS="32"
+PER_DP_BS=""
+LOAD_NEED_EXPLICIT=0
+COMPARE_WITH=""
+COMPARE_BASE_LABEL=""
+COMPARE_TARGET_LABEL=""
 NUM_STEPS=""
 START_STEP="5"
 ACTIVITIES="CPU,GPU"
@@ -111,11 +125,15 @@ while (( $# > 0 )); do
     --mode)            MODE="$2"; shift 2 ;;
     --case)            CASE="$2"; shift 2 ;;
     --bs|--max-concurrency) BS="$2"; shift 2 ;;
+    --per-dp-bs)       PER_DP_BS="$2"; shift 2 ;;
+    --compare-with)    COMPARE_WITH="$2"; shift 2 ;;
+    --compare-base-label)   COMPARE_BASE_LABEL="$2"; shift 2 ;;
+    --compare-target-label) COMPARE_TARGET_LABEL="$2"; shift 2 ;;
     --num-steps)       NUM_STEPS="$2"; shift 2 ;;
     --start-step)      START_STEP="$2"; shift 2 ;;
     --activities)      ACTIVITIES="$2"; shift 2 ;;
     --wait-sec)        WAIT_SEC="$2"; shift 2 ;;
-    --load-need)       LOAD_NEED="$2"; shift 2 ;;
+    --load-need)       LOAD_NEED="$2"; LOAD_NEED_EXPLICIT=1; shift 2 ;;
     --ready-timeout)   READY_TIMEOUT="$2"; shift 2 ;;
     --num-prompts)     NUM_PROMPTS="$2"; shift 2 ;;
     --output-dir)      OUTPUT_DIR="$2"; shift 2 ;;
@@ -164,6 +182,69 @@ if ! mkdir -p "$LOCAL_DIR" 2>/dev/null || [[ ! -w "$LOCAL_DIR" ]]; then
   mkdir -p "$LOCAL_DIR"
   warn "output_dir/local-trace-dir 本地不可写, 本地日志改写到 $LOCAL_DIR"
 fi
+# --per-dp-bs: 把"每 DP 并发"换算成客户端全局并发。探测顺序:
+#   环境变量 DP_SIZE → /server_info 的 dp_size/data_parallel_size → /metrics 的 dp_rank 去重数
+# 换算后 --max-concurrency 和 --load-need 统一为全局口径 (与 sglc.sh FIXED_CONCURRENCY 一致)。
+DP_SIZE="${DP_SIZE:-}"
+if [[ -n "$PER_DP_BS" ]]; then
+  [[ "$PER_DP_BS" =~ ^[1-9][0-9]*$ ]] || die "--per-dp-bs 必须是正整数: $PER_DP_BS"
+  if [[ -n "${DP_SIZE:-}" && "$DP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+    log "dp_size 来自环境变量: $DP_SIZE"
+  elif (( DRY_RUN )); then
+    DP_SIZE=1
+    warn "dry-run 不探测服务, 暂按 dp_size=1 换算; 实际执行时自动读取"
+  else
+    si_tmp="$LOCAL_DIR/server_info.json"
+    curl -s --max-time 5 "$BASE_URL/server_info" > "$si_tmp" 2>/dev/null || true
+    DP_SIZE=$("$PYTHON_BIN" - "$si_tmp" <<'PY' 2>/dev/null || echo 1
+import json, sys
+
+def dig(o, key):
+    if isinstance(o, dict):
+        if isinstance(o.get(key), int) and o[key] > 0:
+            return o[key]
+        for v in o.values():
+            r = dig(v, key)
+            if r:
+                return r
+    elif isinstance(o, list):
+        for v in o:
+            r = dig(v, key)
+            if r:
+                return r
+    return 0
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    print(1)
+else:
+    print(dig(data, "dp_size") or dig(data, "data_parallel_size") or 1)
+PY
+)
+    if [[ "$DP_SIZE" == "1" ]]; then
+      metrics_tmp="$LOCAL_DIR/metrics.early.txt"
+      curl -s --max-time 5 "$BASE_URL/metrics" > "$metrics_tmp" 2>/dev/null || true
+      detected=$("$PYTHON_BIN" - "$metrics_tmp" <<'PY' 2>/dev/null || echo 0
+import re, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+except OSError:
+    print(0)
+else:
+    print(len(set(re.findall(r'dp_rank="?(\d+)"?', text))))
+PY
+)
+      [[ "$detected" =~ ^[1-9][0-9]*$ ]] && DP_SIZE="$detected"
+    fi
+  fi
+  [[ "$DP_SIZE" =~ ^[1-9][0-9]*$ ]] || DP_SIZE=1
+  BS=$((PER_DP_BS * DP_SIZE))
+  (( LOAD_NEED_EXPLICIT )) || LOAD_NEED="$BS"
+  log "per_dp_bs=$PER_DP_BS × dp_size=$DP_SIZE → 全局 bs=$BS, load-need=$LOAD_NEED"
+fi
+
 log "mode=$MODE case=$tag in=$IN_LEN out=$OUT_LEN bs=$BS steps=$NUM_STEPS start_step=$START_STEP wait=${WAIT_SEC}s"
 log "output_dir(服务端)=$OUTPUT_DIR"
 log "local_trace_dir(客户端)=$LOCAL_TRACE_DIR"
@@ -230,6 +311,8 @@ if (( DRY_RUN )); then
     printf ' %q' "${driver_cmd[@]}"; printf '\n'
   fi
   log "[dry-run] start_profile payload: $PAYLOAD"
+  [[ -n "$PER_DP_BS" ]] && log "[dry-run] per-dp-bs=$PER_DP_BS → 全局 bs=$BS (dp_size=$DP_SIZE, load-need=$LOAD_NEED)"
+  [[ -n "$COMPARE_WITH" ]] && log "[dry-run] 抓完自动对比: $COMPARE_WITH vs $LOCAL_DIR"
   (( PERF_FIRST )) && log "[dry-run] --perf-first: 抓取前先完整跑一遍驱动作为性能基准 (输出 $LOCAL_DIR/perf_pass/)"
   (( FLUSH_CACHE )) && log "[dry-run] 每次驱动启动前将 POST $BASE_URL/flush_cache"
   log "[dry-run] 分析: $PYTHON_BIN $script_dir/prof_analyze.py $OUTPUT_DIR --mode $MODE"
@@ -241,7 +324,9 @@ curl -s --max-time 5 -o /dev/null "$BASE_URL/health" || die "服务不可达: $B
 
 # 期望 trace 文件数: 默认取 /server_info 的 tp_size, 取不到按 1 处理
 si_tmp="$LOCAL_DIR/server_info.json"
-curl -s --max-time 5 "$BASE_URL/server_info" > "$si_tmp" 2>/dev/null || true
+if [[ ! -s "$si_tmp" ]]; then
+  curl -s --max-time 5 "$BASE_URL/server_info" > "$si_tmp" 2>/dev/null || true
+fi
 if [[ -z "$EXPECT_RANKS" ]]; then
   EXPECT_RANKS=$("$PYTHON_BIN" - "$si_tmp" <<'PY' 2>/dev/null || echo 1
 import json, sys
@@ -593,6 +678,26 @@ if (( ANALYZE )); then
     fi
   else
     warn "分析失败 (trace 可能不可读, 详见上面的错误)"
+  fi
+fi
+
+# ---- 6. 跨节点对比 (可选) ----
+if [[ -n "$COMPARE_WITH" ]]; then
+  if [[ ! -d "$COMPARE_WITH" ]]; then
+    warn "--compare-with 目录不存在: $COMPARE_WITH, 跳过对比"
+  elif [[ ! -f "$COMPARE_WITH/prof_kernels.csv" ]]; then
+    warn "--compare-with 目录缺少 prof_kernels.csv (需先跑 prof_analyze.py), 跳过对比"
+  else
+    base_label="${COMPARE_BASE_LABEL:-$(basename "$COMPARE_WITH")}"
+    target_label="${COMPARE_TARGET_LABEL:-$(hostname 2>/dev/null || printf target)}"
+    log "跨节点 prof 对比: $base_label vs $target_label"
+    if "$PYTHON_BIN" "$script_dir/prof_compare.py" "$COMPARE_WITH" "$LOCAL_TRACE_DIR" \
+         --label-base "$base_label" --label-target "$target_label" \
+         --steps "$NUM_STEPS" --out "$LOCAL_TRACE_DIR"; then
+      log "对比报告: $LOCAL_TRACE_DIR/prof_compare.md"
+    else
+      warn "跨节点 prof 对比失败 (不影响本次抓取与分析)"
+    fi
   fi
 fi
 
