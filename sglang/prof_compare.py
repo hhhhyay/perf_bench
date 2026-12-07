@@ -195,12 +195,22 @@ def read_params(dirpath, rank_count=0):
     return params
 
 
+def _comparable_value(key, value):
+    """模型在两节点挂载路径不同但 basename 相同时视为同一个模型。"""
+    if value is None:
+        return None
+    s = str(value)
+    if key == "model":
+        return os.path.basename(s.rstrip("/"))
+    return s
+
+
 def compare_params(base, tgt):
     """返回 (matches, mismatches, unavailable)。每项为 (展示名, base 值, target 值)。"""
     matches, mismatches, unavailable = [], [], []
     for key, name, critical in PARAM_FIELDS:
-        b = _get_path(base, key)
-        t = _get_path(tgt, key)
+        b = _comparable_value(key, _get_path(base, key))
+        t = _comparable_value(key, _get_path(tgt, key))
         if b is None or t is None:
             unavailable.append((name, b, t, critical))
         elif str(b) != str(t):
@@ -560,35 +570,38 @@ def render_html(base, tgt, top, steps, md_text="", param_status=None):
     return f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8"><title>{title}</title>
 <style>
-:root{{--bg:#f6f7f9;--fg:#1f2328;--muted:#6b7280;--line:#e5e7eb;--ok:#1a7f37;--bad:#c62828;--warn:#b45309}}
+:root{{--bg:#f4f6f9;--surface:#fff;--fg:#111827;--muted:#6b7280;--line:#e5e9f0;--accent:#4f46e5;--ok:#059669;--ok-bg:#ecfdf5;--ok-line:#a7f3d0;--bad:#e11d48;--bad-bg:#fff1f2;--bad-line:#fecdd3;--warn:#d97706;--warn-bg:#fffbeb;--warn-line:#fde68a}}
 *{{box-sizing:border-box}}
-body{{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;padding:28px;background:var(--bg);color:var(--fg);font-size:13px}}
-h1{{font-size:22px;margin:0 0 6px}} h2{{font-size:15px;margin:26px 0 10px}}
-.sub{{color:var(--muted);margin-bottom:20px}}
-.card{{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 18px;margin-bottom:12px}}
-.card.ok{{border-left:4px solid var(--ok)}} .card.bad{{border-left:4px solid var(--bad)}} .card.warn{{border-left:4px solid var(--warn)}}
-.ct{{font-weight:600;margin-bottom:6px}} .card p{{margin:4px 0;color:var(--muted)}} .why{{color:var(--bad)!important;font-weight:600}}
+body{{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;padding:30px 32px 48px;background:linear-gradient(180deg,#fafbfc 0,var(--bg) 320px);color:var(--fg);font-size:13px;line-height:1.5}}
+h1{{font-size:23px;font-weight:680;letter-spacing:-.02em;margin:0 0 6px;display:flex;align-items:center;gap:11px}}
+h1::before{{content:"";width:5px;height:23px;border-radius:3px;background:linear-gradient(180deg,#818cf8,var(--accent));flex:none}}
+h2{{font-size:12px;font-weight:650;letter-spacing:.09em;text-transform:uppercase;color:#94a3b8;margin:28px 0 10px}}
+.sub{{color:var(--muted);margin:0 0 22px;font-size:12px}}
+.card{{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin-bottom:12px;box-shadow:0 1px 2px rgba(16,24,40,.04),0 2px 8px rgba(16,24,40,.03)}}
+.card.ok{{background:var(--ok-bg);border-color:var(--ok-line);border-left:4px solid var(--ok)}} .card.bad{{background:var(--bad-bg);border-color:var(--bad-line);border-left:4px solid var(--bad)}} .card.warn{{background:var(--warn-bg);border-color:var(--warn-line);border-left:4px solid var(--warn)}}
+.ct{{font-weight:650;margin-bottom:6px}} .card p{{margin:4px 0;color:#4b5563}} .why{{color:var(--bad)!important;font-weight:650}}
 .card ul{{margin:6px 0;padding-left:20px}} .card li{{margin:3px 0}}
-.tag{{background:#fee2e2;color:var(--bad);font-size:11px;padding:1px 5px;border-radius:4px}}
-.metrics{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:14px 0}}
-.metric{{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 16px}}
+.tag{{background:var(--bad-bg);color:var(--bad);border:1px solid var(--bad-line);font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px}}
+.metrics{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin:14px 0}}
+.metric{{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px;box-shadow:0 1px 2px rgba(16,24,40,.04);transition:transform .15s,box-shadow .15s}}
+.metric:hover{{transform:translateY(-2px);box-shadow:0 6px 18px rgba(16,24,40,.08)}}
 .metric.ok{{border-top:3px solid var(--ok)}} .metric.bad{{border-top:3px solid var(--bad)}} .metric.flat{{border-top:3px solid var(--line)}}
-.ml{{color:var(--muted);font-size:12px}} .mv{{font-size:26px;font-weight:650;margin:6px 0}}
-.mu{{font-size:13px;color:var(--muted);margin-left:3px}} .md{{font-weight:600}} .mb{{color:var(--muted);font-size:11px;margin-top:4px}}
-.metric.ok .md{{color:var(--ok)}} .metric.bad .md{{color:var(--bad)}} .metric.flat .md{{color:var(--muted)}}
-ul.findings{{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 18px 14px 34px;list-style:disc}}
-ul.findings li{{margin:5px 0}} .critical{{color:var(--bad);font-weight:600}} .warn{{color:var(--warn)}}
-.bar-row{{display:grid;grid-template-columns:170px 1fr 70px 120px;gap:10px;align-items:center;margin:7px 0}}
-.bar-name{{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
-.bar-track{{background:#eef0f3;border-radius:4px;height:14px;overflow:hidden}}
-.bar{{height:100%;border-radius:4px}} .bar.up{{background:var(--bad);opacity:.75}} .bar.down{{background:var(--ok);opacity:.75}}
-.bar-val{{text-align:right;font-weight:600}} .bar-num{{color:var(--muted);font-size:11px;text-align:right}}
-table{{border-collapse:collapse;width:100%;background:#fff;font-size:12px;border:1px solid var(--line);border-radius:8px;overflow:hidden}}
-th,td{{border-bottom:1px solid var(--line);padding:7px 10px;text-align:left}}
-th{{background:#f0f2f5;font-weight:600;position:sticky;top:0}} td.num{{text-align:right}}
+.ml{{color:var(--muted);font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase}} .mv{{font-size:27px;font-weight:680;letter-spacing:-.02em;margin:6px 0;line-height:1.1;font-variant-numeric:tabular-nums}}
+.mu{{font-size:13px;color:var(--muted);margin-left:3px;font-weight:500}} .md{{display:inline-block;font-weight:650;font-size:12px;padding:2px 9px;border-radius:999px;margin-top:2px}} .mb{{color:var(--muted);font-size:11px;margin-top:8px}}
+.metric.ok .md{{color:var(--ok);background:var(--ok-bg)}} .metric.bad .md{{color:var(--bad);background:var(--bad-bg)}} .metric.flat .md{{color:var(--muted);background:#f3f4f6}}
+ul.findings{{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 18px 14px 36px;list-style:disc;box-shadow:0 1px 2px rgba(16,24,40,.04)}}
+ul.findings li{{margin:6px 0}} .critical{{color:var(--bad);font-weight:650}} .warn{{color:var(--warn);font-weight:600}}
+.bar-row{{display:grid;grid-template-columns:170px 1fr 70px 120px;gap:12px;align-items:center;margin:9px 0}}
+.bar-name{{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#374151}}
+.bar-track{{background:#f1f3f7;border-radius:999px;height:10px;overflow:hidden}}
+.bar{{height:100%;border-radius:999px}} .bar.up{{background:linear-gradient(90deg,#fb7185,var(--bad))}} .bar.down{{background:linear-gradient(90deg,#34d399,var(--ok))}}
+.bar-val{{text-align:right;font-weight:650;font-variant-numeric:tabular-nums}} .bar-num{{color:var(--muted);font-size:11px;text-align:right;font-variant-numeric:tabular-nums}}
+table{{border-collapse:separate;border-spacing:0;width:100%;background:var(--surface);font-size:12px;border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:0 1px 2px rgba(16,24,40,.03)}}
+th,td{{border-bottom:1px solid var(--line);padding:9px 12px;text-align:left}}
+th{{background:#f8fafc;font-weight:650;font-size:11px;letter-spacing:.03em;color:#475569;position:sticky;top:0}} td.num{{text-align:right;font-variant-numeric:tabular-nums}}
 .up{{color:var(--bad)}} .down{{color:var(--ok)}} .flat{{color:var(--muted)}}
-tr:hover td{{background:#fafbfc}}
-.details{{margin-top:8px}} summary{{cursor:pointer;color:var(--muted);font-size:12px}}
+tbody tr:last-child td{{border-bottom:none}} tbody tr:hover td{{background:#fafbfc}}
+.details{{margin-top:12px}} summary{{cursor:pointer;color:var(--muted);font-size:12px;padding:6px 0}} summary:hover{{color:var(--accent)}}
 </style></head><body>
 <h1>{title}</h1>
 <div class="sub">每 step 每 rank 归一 · steps={steps} · ranks {base['ranks']} → {tgt['ranks']} · 完整明细见 prof_compare.md</div>

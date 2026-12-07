@@ -229,6 +229,18 @@ class ProfCompareUnitTest(unittest.TestCase):
         matches, mismatches, unavailable = compare_params(base, {"mode": "decode"})
         self.assertTrue(unavailable, "缺失字段应进入 unavailable")
 
+    def test_compare_params_model_path_basename(self):
+        a = {"model": "/data/model/DeepSeek-V4.1-Flash-int4"}
+        b = {"model": "/public4/share/maas/DeepSeek-V4.1-Flash-int4/"}
+        matches, mismatches, _ = compare_params(a, b)
+        self.assertFalse(mismatches, "同一模型的不同挂载路径不应判为不一致")
+        self.assertEqual(len(matches), 1)
+
+        c = {"model": "/data/model/Other-Model"}
+        matches, mismatches, _ = compare_params(a, c)
+        self.assertEqual(len(mismatches), 1)
+        self.assertTrue(mismatches[0][3], "模型不同仍应标记为关键参数")
+
     def test_load_profile_reads_params_snapshot(self):
         with tempfile.TemporaryDirectory() as td:
             a = make_profile_dir(td, "a")
