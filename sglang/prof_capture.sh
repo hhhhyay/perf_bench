@@ -450,6 +450,8 @@ run_perf_pass() {
   check_driver_python
   (( FLUSH_CACHE )) && flush_cache
   log "[perf基准] 开始完整性能基准轮 (num_prompts=$NUM_PROMPTS, 同抓取轮负载), 输出 $perf_dir/"
+  log "[perf基准] 本轮 stdout/stderr 重定向到 $perf_dir/driver.log, 期间终端无输出是正常现象"
+  log "[perf基准] 想看实时进度请另开终端: tail -f $perf_dir/driver.log"
   ( cd "$repo_root" && exec env "${DRIVER_ENVS[@]+"${DRIVER_ENVS[@]}"}" "${perf_cmd[@]}" ) > "$perf_dir/driver.log" 2>&1
   local rc=$?
   if (( rc != 0 )); then
@@ -650,6 +652,7 @@ gz_ok() {
 prev=""
 same=0
 ready=0
+settle_report=$(( $(date +%s) ))
 for _ in $(seq 1 60); do
   cur=$(snap)
   cur_cnt=$(find "$LOCAL_TRACE_DIR" -maxdepth 1 -name '*.trace.json.gz' -size +0c 2>/dev/null | wc -l)
@@ -658,6 +661,11 @@ for _ in $(seq 1 60); do
     ready=1
     break
   fi
+  now=$(date +%s)
+  if (( now - settle_report >= 30 )); then
+    settle_report=$now
+    log "等待 trace 稳定: $cur_cnt/$EXPECT_RANKS 个已落盘, 大小连续稳定 ${same}/2 次, gzip 校验中 (此阶段无其他输出属正常)"
+  fi
   prev="$cur"
   sleep 3
 done
@@ -665,6 +673,31 @@ done
 
 # 保存一份服务端参数快照, 便于回溯
 curl -s --max-time 5 "$BASE_URL/server_info" > "$LOCAL_DIR/server_info.json" 2>/dev/null || true
+
+# 落盘本次抓取参数, 供 prof_compare.py 校验两次是否同口径
+"$PYTHON_BIN" - "$LOCAL_DIR/prof_params.json" "$MODE" "$in_s" "$out_s" "$hit_s" \
+    "$BS" "$PER_DP_BS" "$DP_SIZE" "$NUM_STEPS" "$START_STEP" "$ACTIVITIES" \
+    "$FAKE_PREFILL" "$NUM_PROMPTS" "$EXPECT_RANKS" "$MODEL" "$BASE_URL" <<'PY' 2>/dev/null || true
+import json, sys
+p = sys.argv[1]
+data = {
+    "mode": sys.argv[2],
+    "case": {"in": sys.argv[3], "out": sys.argv[4], "hit": sys.argv[5]},
+    "bs": int(sys.argv[6] or 0),
+    "per_dp_bs": int(sys.argv[7] or 0),
+    "dp_size": int(sys.argv[8] or 1),
+    "num_steps": int(sys.argv[9] or 0),
+    "start_step": int(sys.argv[10] or 0),
+    "activities": [a.strip() for a in sys.argv[11].split(",") if a.strip()],
+    "fake_prefill": sys.argv[12] == "1",
+    "num_prompts": int(sys.argv[13] or 0),
+    "ranks": int(sys.argv[14] or 0),
+    "model": sys.argv[15],
+    "base_url": sys.argv[16],
+}
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+PY
 
 # ---- 5. 自动分析 ----
 if (( ANALYZE )); then

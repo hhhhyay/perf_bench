@@ -5,10 +5,13 @@
     prof_kernels.csv  kernel,count,total_ms,mean_us,share_pct
     prof_ranks.csv    file,span_s,gpu_busy_s,busy_pct,events,parse_s
     prof_sched.csv    gaps/comm/head/tail gap 等
-可选读取 driver.jsonl / perf_pass/driver.jsonl 里的客户端 TPOT 做对账。
+可选:
+    prof_params.json  prof_capture.sh 落盘的抓取参数, 用于校验两次是否同口径
+    perf_pass/driver.jsonl  客户端 TPOT, 用于 TPOT 对账
 
 所有耗时指标统一归一到 "每 step 每 rank 的毫秒数", 这样两次抓取即使
-rank 数或 num_steps 不同也可以直接比较。
+rank 数或 num_steps 不同也可以直接比较。但**参数不一致时结论不可归因于
+节点差异**, 报告会在顶部显著标注。
 
 用法:
     python3 sglang/prof_compare.py <BASE_DIR> <TARGET_DIR> \
@@ -18,7 +21,7 @@ rank 数或 num_steps 不同也可以直接比较。
 输出:
     <out>/prof_compare.md      人类可读差异报告 (含自动结论)
     <out>/prof_compare.csv     kernel 级差异明细
-    <out>/prof_compare.html    可直接打开的对比看板
+    <out>/prof_compare.html    对比看板 (顶部结论卡片 + 分类差异)
 """
 
 import argparse
@@ -26,7 +29,28 @@ import csv
 import html
 import json
 import os
+import re
 import sys
+
+
+# 参数一致性校验: (json 键, 展示名, 是否关键)
+# 关键参数不一致 -> 报告顶部红色警告, 结论不能直接归因于节点/版本差异。
+PARAM_FIELDS = [
+    ("mode", "抓取模式", True),
+    ("case.in", "输入长度", True),
+    ("case.out", "输出长度", True),
+    ("case.hit", "命中率", True),
+    ("bs", "全局并发", True),
+    ("per_dp_bs", "每 DP 并发", True),
+    ("dp_size", "DP size", True),
+    ("num_steps", "抓取步数", True),
+    ("start_step", "起始 step", False),
+    ("activities", "profiler activities", False),
+    ("fake_prefill", "fake-prefill", True),
+    ("num_prompts", "请求数", False),
+    ("ranks", "rank 数", True),
+    ("model", "模型", True),
+]
 
 
 def read_csv(path):
@@ -86,6 +110,23 @@ def rank_order(name):
     return out or [(1, os.path.basename(name))]
 
 
+def rank_key(name):
+    """从 trace 文件名提取 rank 标识, 忽略时间戳前缀。
+
+    nmz9/nmz106 的文件名带不同时间戳 (1796608514... vs 1796631226...),
+    按完整文件名匹配会全部"无法对齐"; 实际两者 TP-0..TP-7 一一对应。
+    """
+    n = os.path.basename(name)
+    m = re.search(r"(TP[-_]?\d+[-_]DP[-_]?\d+[-_]EP[-_]?\d+)", n, re.I)
+    if m:
+        return re.sub(r"[-_]", "-", m.group(1)).upper()
+    for pat in (r"rank(\d+)", r"^p(\d+)"):
+        m = re.search(pat, n, re.I)
+        if m:
+            return f"RANK{int(m.group(1))}"
+    return n
+
+
 def read_client(path):
     if not os.path.exists(path):
         return {}
@@ -106,6 +147,67 @@ def read_client(path):
         ):
             return obj
     return {}
+
+
+def _dig(obj, *keys):
+    for k in keys:
+        if isinstance(obj, dict) and k in obj:
+            return obj[k]
+    return None
+
+
+def _get_path(params, dotted):
+    cur = params
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    if isinstance(cur, list):
+        return ",".join(str(x) for x in cur)
+    return cur
+
+
+def read_params(dirpath, rank_count=0):
+    """读取 prof_params.json, 缺失时从 server_info.json 尽量兜底。"""
+    path = os.path.join(dirpath, "prof_params.json")
+    params = {}
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                params = loaded
+        except (OSError, json.JSONDecodeError):
+            pass
+    si_path = os.path.join(dirpath, "server_info.json")
+    if os.path.exists(si_path):
+        try:
+            with open(si_path, encoding="utf-8") as f:
+                si = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            si = {}
+        if si:
+            params.setdefault("dp_size", _dig(si, "dp_size", "data_parallel_size"))
+            params.setdefault("tp_size", _dig(si, "tp_size", "tensor_parallel_size"))
+            params.setdefault("model", _dig(si, "model_path", "model", "served_model_name"))
+            params.setdefault("max_running_requests", _dig(si, "max_running_requests"))
+    params.setdefault("ranks", rank_count)
+    return params
+
+
+def compare_params(base, tgt):
+    """返回 (matches, mismatches, unavailable)。每项为 (展示名, base 值, target 值)。"""
+    matches, mismatches, unavailable = [], [], []
+    for key, name, critical in PARAM_FIELDS:
+        b = _get_path(base, key)
+        t = _get_path(tgt, key)
+        if b is None or t is None:
+            unavailable.append((name, b, t, critical))
+        elif str(b) != str(t):
+            mismatches.append((name, b, t, critical))
+        else:
+            matches.append((name, b, critical))
+    return matches, mismatches, unavailable
 
 
 def load_profile(dirpath, steps, label):
@@ -147,6 +249,7 @@ def load_profile(dirpath, steps, label):
 
     driver = (read_client(os.path.join(dirpath, "perf_pass", "driver.jsonl"))
               or read_client(os.path.join(dirpath, "driver.jsonl")))
+    rank_rows = sorted(ranks, key=lambda r: rank_order(r.get("file", "")))
 
     return {
         "label": label, "dir": dirpath, "steps": steps,
@@ -157,8 +260,9 @@ def load_profile(dirpath, steps, label):
         "kernel_ms_step_rank": sum(fnum(r, "total_ms") for r in kernels) / denom,
         "sched": {k: v / denom for k, v in sched_sums.items()},
         "kernels": kmap, "categories": catmap,
-        "rank_rows": sorted(ranks, key=lambda r: rank_order(r.get("file", ""))),
+        "rank_rows": rank_rows,
         "driver": driver,
+        "params": read_params(dirpath, len(ranks)),
     }
 
 
@@ -175,91 +279,146 @@ def delta_row(label, base, target, unit="", better="auto"):
             f"{diff:+.3f}{unit}", pct, verdict)
 
 
-def render_md(base, tgt, top, steps):
-    L = []
-    L.append(f"# Profiler 跨节点对比: {base['label']} vs {tgt['label']}")
-    L.append("")
-    L.append(f"> 口径: 所有耗时按 **每 step 每 rank** 归一 (steps={steps}, "
-             f"ranks {base['ranks']} → {tgt['ranks']})。"
-             f"基线目录 `{base['dir']}`；对比目录 `{tgt['dir']}`。")
-    L.append("")
-
-    L.append("## 1. 总览")
-    L.append("")
-    L.append(f"| 指标 | {base['label']} | {tgt['label']} | 差值 | 相对 | 判断 |")
-    L.append("|---|---:|---:|---:|---:|---|")
-    overview = [
-        delta_row("GPU busy 占比 (%)", base["busy_pct"], tgt["busy_pct"], better="neutral"),
-        delta_row("GPU busy (ms/step/rank)", base["busy_ms_step_rank"], tgt["busy_ms_step_rank"], better="neutral"),
-        delta_row("窗口 span (ms/step/rank)", base["span_ms_step_rank"], tgt["span_ms_step_rank"], better="lower"),
-        delta_row("kernel 累计 (ms/step/rank)", base["kernel_ms_step_rank"], tgt["kernel_ms_step_rank"], better="lower"),
-        delta_row("有效窗口 (ms/step/rank)", base["sched"]["span_active_ms"], tgt["sched"]["span_active_ms"], better="higher"),
-    ]
-    for key, name in (("gaps_total_ms", "空档 gap"), ("comm_ms", "通信 kernel"),
-                      ("comm_exposed_ms", "通信暴露"), ("comm_hidden_ms", "被重叠通信"),
-                      ("comm_dispatch_ms", "dispatch"), ("comm_combine_ms", "combine"),
-                      ("head_gap_ms", "起始空档"), ("tail_gap_ms", "收尾空档")):
-        overview.append(delta_row(f"{name} (ms/step/rank)",
-                                  base["sched"][key], tgt["sched"][key], better="lower"))
-    for row in overview:
-        L.append("| " + " | ".join(row) + " |")
-    L.append("")
-
-    L.append("## 2. 自动结论")
-    L.append("")
-    findings = []
-    if base["ranks"] != tgt["ranks"]:
-        findings.append(
-            f"- 注意: 两次抓取的 rank 数不同 ({base['ranks']} → {tgt['ranks']})。"
-            f"已按每 rank 归一, 但 TP/DP 拓扑变化本身会改变通信模式, 不能直接归因于节点性能。")
-    bp = tgt["busy_pct"] - base["busy_pct"]
-    if abs(bp) >= 1.0:
-        findings.append(
-            f"- GPU busy 占比 {base['busy_pct']:.1f}% → {tgt['busy_pct']:.1f}% "
-            f"({bp:+.1f}pp), {'下降' if bp < 0 else '上升'}是本次最显著的整窗变化。")
-    ce = tgt["sched"]["comm_exposed_ms"] - base["sched"]["comm_exposed_ms"]
-    if abs(ce) >= 0.1:
-        findings.append(
-            f"- 通信暴露 {base['sched']['comm_exposed_ms']:.3f} → "
-            f"{tgt['sched']['comm_exposed_ms']:.3f} ms/step/rank ({ce:+.3f}), "
-            f"{'变多, 优先检查 NCCL/网络拓扑和 TP 组分布' if ce > 0 else '减少, 通信重叠更好'}。")
-    kd = tgt["kernel_ms_step_rank"] - base["kernel_ms_step_rank"]
-    if abs(kd) >= 0.1:
-        findings.append(
-            f"- kernel 累计耗时 {base['kernel_ms_step_rank']:.3f} → "
-            f"{tgt['kernel_ms_step_rank']:.3f} ms/step/rank ({kd:+.3f})。")
-
+def kernel_diffs(base, tgt):
     diffs = []
     for name in set(base["kernels"]) | set(tgt["kernels"]):
         b = base["kernels"].get(name, {}).get("ms_per_step_rank", 0.0)
         t = tgt["kernels"].get(name, {}).get("ms_per_step_rank", 0.0)
         diffs.append((t - b, name, b, t))
     diffs.sort(key=lambda x: x[0])
-    if diffs:
-        up = [d for d in diffs if d[0] > 0][-3:][::-1]
-        down = [d for d in diffs if d[0] < 0][:3]
-        def short(name):
-            return name if len(name) <= 62 else name[:59] + "..."
-        if up:
-            findings.append("- 耗时增加最多的 kernel:")
-            for d, name, b, t in up:
-                findings.append(f"  - `{short(name)}` [{categorize(name)}] "
-                                f"{b:.3f} → {t:.3f} ({d:+.3f} ms/step/rank)")
-        if down:
-            findings.append("- 耗时减少最多的 kernel:")
-            for d, name, b, t in down:
-                findings.append(f"  - `{short(name)}` [{categorize(name)}] "
-                                f"{b:.3f} → {t:.3f} ({d:+.3f} ms/step/rank)")
+    return diffs
+
+
+def findings_for(base, tgt, diffs, param_status):
+    """结构化结论: (级别, 文本)。级别 critical/warn/info。"""
+    out = []
+    matches, mismatches, unavailable = param_status
+    critical_bad = [x for x in mismatches if x[3]]
+    if critical_bad:
+        names = "、".join(x[0] for x in critical_bad)
+        out.append(("critical", f"抓取参数不一致 ({names}), 本次差异**不能**直接归因于节点/版本性能"))
+    elif mismatches:
+        names = "、".join(x[0] for x in mismatches)
+        out.append(("warn", f"非关键参数不同 ({names}), 对账时留意口径"))
+    if unavailable:
+        names = "、".join(x[0] for x in unavailable)
+        out.append(("warn", f"以下参数缺失, 无法校验: {names} (老抓包没有 prof_params.json 属正常)"))
+
+    if base["ranks"] != tgt["ranks"]:
+        out.append(("warn", f"rank 数不同 ({base['ranks']} → {tgt['ranks']}), "
+                            "TP/DP 拓扑变化本身会改变通信模式"))
+    bp = tgt["busy_pct"] - base["busy_pct"]
+    if abs(bp) >= 1.0:
+        out.append(("info", f"GPU busy {base['busy_pct']:.1f}% → {tgt['busy_pct']:.1f}% "
+                            f"({bp:+.1f}pp)"))
+    ce = tgt["sched"]["comm_exposed_ms"] - base["sched"]["comm_exposed_ms"]
+    if abs(ce) >= 0.1:
+        out.append(("info", f"通信暴露 {base['sched']['comm_exposed_ms']:.2f} → "
+                            f"{tgt['sched']['comm_exposed_ms']:.2f} ms/step/rank ({ce:+.2f})"))
+    kd = tgt["kernel_ms_step_rank"] - base["kernel_ms_step_rank"]
+    if abs(kd) >= 0.1:
+        out.append(("info", f"kernel 累计 {base['kernel_ms_step_rank']:.2f} → "
+                            f"{tgt['kernel_ms_step_rank']:.2f} ms/step/rank ({kd:+.2f})"))
+    return out
+
+
+def render_md(base, tgt, top, steps, param_status=None):
+    if param_status is None:
+        param_status = compare_params({}, {})
+    diffs = kernel_diffs(base, tgt)
+    L = []
+    L.append(f"# Profiler 跨节点对比: {base['label']} vs {tgt['label']}")
+    L.append("")
+    L.append(f"> 口径: 所有耗时按 **每 step 每 rank** 归一 (steps={steps}, "
+             f"ranks {base['ranks']} → {tgt['ranks']})。")
+    L.append("")
+
+    matches, mismatches, unavailable = param_status
+    L.append("## 1. 参数一致性")
+    L.append("")
+    if mismatches:
+        L.append("| 参数 | 基线 | 对比 | 关键 |")
+        L.append("|---|---|---|---|")
+        for name, b, t, critical in mismatches:
+            L.append(f"| {name} | {b} | {t} | {'是' if critical else '否'} |")
+        L.append("")
+        if any(x[3] for x in mismatches):
+            L.append("> **警告: 关键参数不一致, 差异不能直接归因于节点/版本性能。**")
+            L.append("")
+    else:
+        L.append(f"关键参数一致 ({len(matches)} 项)。" if matches else "没有可用的参数快照。")
+        L.append("")
+    if unavailable:
+        L.append("缺失参数: " + "、".join(x[0] for x in unavailable) + "。")
+        L.append("")
+
+    L.append("## 2. 总览")
+    L.append("")
+    L.append(f"| 指标 | {base['label']} | {tgt['label']} | 差值 | 相对 |")
+    L.append("|---|---:|---:|---:|---:|")
+    overview = [
+        delta_row("GPU busy 占比 (%)", base["busy_pct"], tgt["busy_pct"]),
+        delta_row("窗口 span (ms/step/rank)", base["span_ms_step_rank"], tgt["span_ms_step_rank"]),
+        delta_row("kernel 累计 (ms/step/rank)", base["kernel_ms_step_rank"], tgt["kernel_ms_step_rank"]),
+        delta_row("空档 gap (ms/step/rank)", base["sched"]["gaps_total_ms"], tgt["sched"]["gaps_total_ms"]),
+        delta_row("通信暴露 (ms/step/rank)", base["sched"]["comm_exposed_ms"], tgt["sched"]["comm_exposed_ms"]),
+        delta_row("dispatch (ms/step/rank)", base["sched"]["comm_dispatch_ms"], tgt["sched"]["comm_dispatch_ms"]),
+        delta_row("combine (ms/step/rank)", base["sched"]["comm_combine_ms"], tgt["sched"]["comm_combine_ms"]),
+    ]
+    for row in overview:
+        L.append("| " + " | ".join(row[:5]) + " |")
+    L.append("")
+
+    L.append("## 3. 自动结论")
+    L.append("")
+    findings = findings_for(base, tgt, diffs, param_status)
+    for level, text in findings:
+        prefix = "**" if level == "critical" else ""
+        L.append(f"- {prefix}{text}{prefix}")
+    if not findings:
+        L.append("- 两次抓取的指标差异很小, 未发现显著变化。")
+    L.append("")
+
+    L.append("## 4. 按类别聚合的差异")
+    L.append("")
+    L.append("| 类别 | 基线 | 对比 | Δ |")
+    L.append("|---|---:|---:|---:|")
     catdiffs = []
     for cat in set(base["categories"]) | set(tgt["categories"]):
         b = base["categories"].get(cat, {}).get("ms", 0.0)
         t = tgt["categories"].get(cat, {}).get("ms", 0.0)
         catdiffs.append((t - b, cat, b, t))
     catdiffs.sort(key=lambda x: abs(x[0]), reverse=True)
-    if catdiffs:
-        findings.append("- 按类别聚合的差异 Top3:")
-        for d, cat, b, t in catdiffs[:3]:
-            findings.append(f"  - {cat}: {b:.3f} → {t:.3f} ({d:+.3f} ms/step/rank)")
+    for d, cat, b, t in catdiffs:
+        L.append(f"| {cat} | {b:.3f} | {t:.3f} | {d:+.3f} |")
+    L.append("")
+
+    L.append(f"## 5. Kernel 差异 Top{top} (按 |Δ ms/step/rank|)")
+    L.append("")
+    L.append(f"| # | kernel | 类别 | {base['label']} | {tgt['label']} | Δ | Δ% |")
+    L.append("|---|---|---|---:|---:|---:|---:|")
+    for i, (d, name, b, t) in enumerate(sorted(diffs, key=lambda x: abs(x[0]), reverse=True)[:top], 1):
+        pct = f"{d / b * 100:+.1f}%" if b else "n/a"
+        nm = name if len(name) <= 70 else name[:67] + "..."
+        L.append(f"| {i} | `{html.escape(nm)}` | {categorize(name)} | {b:.3f} | {t:.3f} | "
+                 f"{d:+.3f} | {pct} |")
+    L.append("")
+
+    L.append("## 6. 逐 rank 差异")
+    L.append("")
+    L.append("| rank | 基线 busy% | 对比 busy% | Δ |")
+    L.append("|---|---:|---:|---:|")
+    br = {rank_key(r.get("file", "")): fnum(r, "busy_pct") for r in base["rank_rows"]}
+    tr = {rank_key(r.get("file", "")): fnum(r, "busy_pct") for r in tgt["rank_rows"]}
+    for key in sorted(set(br) | set(tr), key=rank_order):
+        b, t = br.get(key), tr.get(key)
+        if b is None or t is None:
+            L.append(f"| {key} | {'-' if b is None else f'{b:.1f}'} | "
+                     f"{'-' if t is None else f'{t:.1f}'} | 无法对齐 |")
+        else:
+            L.append(f"| {key} | {b:.1f} | {t:.1f} | {t - b:+.1f}pp |")
+    L.append("")
+
     for prof in (base, tgt):
         drv = prof["driver"]
         if not drv:
@@ -267,103 +426,187 @@ def render_md(base, tgt, top, steps):
         keys = [k for k in ("mean_tpot_ms", "mean_ttft_ms", "output_throughput",
                             "request_throughput") if k in drv]
         if keys:
-            findings.append(f"- {prof['label']} 客户端指标: " + ", ".join(
-                f"{k}={drv[k]}" for k in keys))
-    L.extend(findings if findings else ["- 两次抓取的指标差异很小, 未发现显著变化。"])
-    L.append("")
-
-    L.append(f"## 3. Kernel 差异 Top{top} (按 |Δ ms/step/rank|)")
-    L.append("")
-    L.append(f"| # | kernel | 类别 | {base['label']} | {tgt['label']} | Δ | Δ% |")
-    L.append("|---|---|---|---:|---:|---:|---:|")
-    ranked = sorted(diffs, key=lambda x: abs(x[0]), reverse=True)[:top]
-    for i, (d, name, b, t) in enumerate(ranked, 1):
-        pct = (d / b * 100.0) if b else 0.0
-        nm = name if len(name) <= 70 else name[:67] + "..."
-        L.append(f"| {i} | `{html.escape(nm)}` | {categorize(name)} | {b:.3f} | {t:.3f} | "
-                 f"{d:+.3f} | {pct:+.1f}% |")
-    L.append("")
-
-    L.append("## 4. 逐 rank 差异")
-    L.append("")
-    L.append(f"| rank 文件 | {base['label']} busy% | {tgt['label']} busy% | Δ |")
-    L.append("|---|---:|---:|---:|")
-    br = {r.get("file", ""): fnum(r, "busy_pct") for r in base["rank_rows"]}
-    tr = {r.get("file", ""): fnum(r, "busy_pct") for r in tgt["rank_rows"]}
-    for name in sorted(set(br) | set(tr)):
-        b, t = br.get(name), tr.get(name)
-        if b is None or t is None:
-            L.append(f"| {name} | {'-' if b is None else f'{b:.1f}'} | "
-                     f"{'-' if t is None else f'{t:.1f}'} | 无法对齐 |")
-        else:
-            L.append(f"| {name} | {b:.1f} | {t:.1f} | {t - b:+.1f}pp |")
-    L.append("")
+            L.append(f"{prof['label']} 客户端指标: " + ", ".join(
+                f"{k}={drv[k]:.3f}" if isinstance(drv[k], (int, float)) else f"{k}={drv[k]}"
+                for k in keys))
+            L.append("")
     return "\n".join(L)
 
 
-def render_html(base, tgt, top, steps, md_text):
-    sections = []
-    current = ""
-    rows = []
-    notes = []
-    def flush():
-        if not rows and not notes:
-            return
-        heading = f"<h2>{html.escape(current)}</h2>"
-        if notes:
-            items = []
-            for text in notes:
-                sub = text.startswith("  - ")
-                items.append(f"<li>{'&nbsp;&nbsp;' if sub else ''}{html.escape(text[4:] if sub else text[2:])}</li>")
-            sections.append(heading + "<ul>" + "".join(items) + "</ul>")
-            rows.clear()
-            notes.clear()
-            return
-        body = []
-        for cells in rows:
-            tds = []
-            for i, cell in enumerate(cells):
-                text = html.escape(cell)
-                if i >= 3 and cell.startswith("+"):
-                    text = f'<span style="color:#c0392b">{text}</span>'
-                elif i >= 3 and cell.startswith("-"):
-                    text = f'<span style="color:#1e8449">{text}</span>'
-                tds.append(f"<td>{text}</td>")
-            body.append("<tr>" + "".join(tds) + "</tr>")
-        sections.append(heading + "<table>" + "".join(body) + "</table>")
-        rows.clear()
-        notes.clear()
-    for line in md_text.splitlines():
-        if line.startswith("## "):
-            flush()
-            current = line[3:].strip()
-            continue
-        if current.startswith("2. 自动结论"):
-            if line.startswith("  - ") or line.startswith("- "):
-                notes.append(line)
-            continue
-        if not line.startswith("|") or line.startswith("|---"):
-            continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
-        if not cells or all(set(c) <= set("-: ") for c in cells):
-            continue
-        rows.append(cells)
-    flush()
-    title = html.escape(f"{base['label']} vs {tgt['label']} profiler 对比")
+def render_html(base, tgt, top, steps, md_text="", param_status=None):
+    """独立的结论式看板: 顶部卡片 + 分类条形 + 明细表。"""
+    if param_status is None:
+        param_status = compare_params({}, {})
+    matches, mismatches, unavailable = param_status
+    diffs = kernel_diffs(base, tgt)
+    findings = findings_for(base, tgt, diffs, param_status)
+    title = html.escape(f"{base['label']} vs {tgt['label']} · Profiler 对比")
+
+    def esc(x):
+        return html.escape(str(x))
+
+    # ---- 参数状态卡片 ----
+    if mismatches:
+        critical = [x for x in mismatches if x[3]]
+        cls = "bad" if critical else "warn"
+        head = "参数不一致" if critical else "非关键参数差异"
+        items = "".join(
+            f"<li>{esc(n)}: <b>{esc(b)}</b> → <b>{esc(t)}</b>"
+            f"{' <span class=tag>关键</span>' if c else ''}</li>"
+            for n, b, t, c in sorted(mismatches, key=lambda x: not x[3])
+        )
+        param_card = (f'<div class="card {cls}"><div class="ct">{head}</div>'
+                      f'<ul>{items}</ul>'
+                      + ("<p class=why>关键参数不同, 以下性能差异不能直接归因于节点或版本。</p>"
+                         if critical else "")
+                      + "</div>")
+    elif unavailable:
+        param_card = (f'<div class="card warn"><div class="ct">参数未校验</div>'
+                      f'<p>缺少 prof_params.json, 无法确认是否同口径。缺失: '
+                      f'{esc("、".join(x[0] for x in unavailable))}</p></div>')
+    else:
+        param_card = (f'<div class="card ok"><div class="ct">参数一致 ✓</div>'
+                      f'<p>{len(matches)} 项抓取参数完全相同, 可比。</p></div>')
+
+    # ---- 核心指标卡片 ----
+    def pct_change(b, t):
+        if not b:
+            return "n/a"
+        return f"{(t - b) / b * 100:+.1f}%"
+
+    def metric_card(name, b, t, unit="ms", digits=1, lower_better=True):
+        diff = t - b
+        good = diff < 0 if lower_better else diff > 0
+        cls = "flat" if abs(diff) < 0.05 else ("ok" if good else "bad")
+        return (f'<div class="metric {cls}"><div class="ml">{esc(name)}</div>'
+                f'<div class="mv">{t:.{digits}f}<span class="mu">{unit}</span></div>'
+                f'<div class="md">{diff:+.{digits}f} ({pct_change(b, t)}) vs {esc(base["label"])}</div>'
+                f'<div class="mb">{b:.{digits}f} → {t:.{digits}f}</div></div>')
+
+    metrics = "".join([
+        metric_card("每步耗时 (kernel 累计)", base["kernel_ms_step_rank"],
+                    tgt["kernel_ms_step_rank"]),
+        metric_card("通信暴露", base["sched"]["comm_exposed_ms"],
+                    tgt["sched"]["comm_exposed_ms"]),
+        metric_card("dispatch", base["sched"]["comm_dispatch_ms"],
+                    tgt["sched"]["comm_dispatch_ms"]),
+        metric_card("GPU busy", base["busy_pct"], tgt["busy_pct"], "%", 1,
+                    lower_better=False),
+    ])
+
+    # ---- 结论 ----
+    finding_items = "".join(
+        f'<li class="{esc(lv)}">{html.escape(txt).replace("**", "")}</li>'
+        for lv, txt in findings
+    ) or '<li>两次抓取差异很小</li>'
+
+    # ---- 分类差异条 ----
+    catdiffs = []
+    for cat in set(base["categories"]) | set(tgt["categories"]):
+        b = base["categories"].get(cat, {}).get("ms", 0.0)
+        t = tgt["categories"].get(cat, {}).get("ms", 0.0)
+        catdiffs.append((t - b, cat, b, t))
+    catdiffs.sort(key=lambda x: abs(x[0]), reverse=True)
+    max_abs = max((abs(x[0]) for x in catdiffs), default=1.0) or 1.0
+    bars = []
+    for d, cat, b, t in catdiffs[:6]:
+        w = min(100.0, abs(d) / max_abs * 100)
+        cls = "up" if d > 0.005 else ("down" if d < -0.005 else "flat")
+        bars.append(
+            f'<div class="bar-row"><div class="bar-name">{esc(cat)}</div>'
+            f'<div class="bar-track"><div class="bar {cls}" style="width:{w:.1f}%"></div></div>'
+            f'<div class="bar-val {cls}">{d:+.2f}</div>'
+            f'<div class="bar-num">{b:.2f} → {t:.2f}</div></div>'
+        )
+
+    # ---- kernel Top 表 (只列 |Δ| 最大的, 名字缩短) ----
+    krows = []
+    for i, (d, name, b, t) in enumerate(
+        sorted(diffs, key=lambda x: abs(x[0]), reverse=True)[:top], 1
+    ):
+        short = name if len(name) <= 54 else name[:51] + "..."
+        pct = f"{d / b * 100:+.0f}%" if b else "n/a"
+        cls = "up" if d > 0.005 else ("down" if d < -0.005 else "flat")
+        krows.append(
+            f'<tr><td>{i}</td><td title="{esc(name)}">{esc(short)}</td>'
+            f'<td>{esc(categorize(name))}</td><td>{b:.2f}</td><td>{t:.2f}</td>'
+            f'<td class="{cls}">{d:+.2f}</td><td class="{cls}">{pct}</td></tr>'
+        )
+
+    # ---- 逐 rank 表 ----
+    br = {rank_key(r.get("file", "")): fnum(r, "busy_pct") for r in base["rank_rows"]}
+    tr = {rank_key(r.get("file", "")): fnum(r, "busy_pct") for r in tgt["rank_rows"]}
+    rrows = []
+    for key in sorted(set(br) | set(tr), key=rank_order):
+        b, t = br.get(key), tr.get(key)
+        if b is None or t is None:
+            rrows.append(f'<tr><td>{esc(key)}</td><td>{b if b is not None else "-"}</td>'
+                         f'<td>{t if t is not None else "-"}</td><td>无法对齐</td></tr>')
+        else:
+            cls = "up" if t - b > 0.05 else ("down" if t - b < -0.05 else "flat")
+            rrows.append(f'<tr><td>{esc(key)}</td><td>{b:.1f}</td><td>{t:.1f}</td>'
+                         f'<td class="{cls}">{t - b:+.1f}pp</td></tr>')
+
+    client = []
+    for prof in (base, tgt):
+        drv = prof["driver"]
+        if drv and "mean_tpot_ms" in drv:
+            client.append(f'<li>{esc(prof["label"])}: TPOT {float(drv["mean_tpot_ms"]):.2f} ms'
+                          + (f', TTFT {float(drv["mean_ttft_ms"]):.1f} ms'
+                             if "mean_ttft_ms" in drv else "") + "</li>")
+    client_html = ("<div class=card><div class=ct>客户端指标 (对账参考)</div><ul>"
+                   + "".join(client) + "</ul></div>") if client else ""
+
     return f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8"><title>{title}</title>
 <style>
-body{{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:24px;color:#1f2937;background:#f8fafc}}
-h1{{font-size:20px;font-weight:600}} h2{{font-size:15px;font-weight:600;margin-top:24px}}
-p{{font-size:13px;color:#64748b}}
-table{{border-collapse:collapse;width:100%;font-size:12px;background:#fff;margin-bottom:12px}}
-th,td{{border:1px solid #e2e8f0;padding:6px 10px;text-align:left;vertical-align:top}}
-tr:nth-child(even) td{{background:#f8fafc}}
-td:nth-child(n+4){{text-align:right}}
+:root{{--bg:#f6f7f9;--fg:#1f2328;--muted:#6b7280;--line:#e5e7eb;--ok:#1a7f37;--bad:#c62828;--warn:#b45309}}
+*{{box-sizing:border-box}}
+body{{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;padding:28px;background:var(--bg);color:var(--fg);font-size:13px}}
+h1{{font-size:22px;margin:0 0 6px}} h2{{font-size:15px;margin:26px 0 10px}}
+.sub{{color:var(--muted);margin-bottom:20px}}
+.card{{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 18px;margin-bottom:12px}}
+.card.ok{{border-left:4px solid var(--ok)}} .card.bad{{border-left:4px solid var(--bad)}} .card.warn{{border-left:4px solid var(--warn)}}
+.ct{{font-weight:600;margin-bottom:6px}} .card p{{margin:4px 0;color:var(--muted)}} .why{{color:var(--bad)!important;font-weight:600}}
+.card ul{{margin:6px 0;padding-left:20px}} .card li{{margin:3px 0}}
+.tag{{background:#fee2e2;color:var(--bad);font-size:11px;padding:1px 5px;border-radius:4px}}
+.metrics{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:14px 0}}
+.metric{{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 16px}}
+.metric.ok{{border-top:3px solid var(--ok)}} .metric.bad{{border-top:3px solid var(--bad)}} .metric.flat{{border-top:3px solid var(--line)}}
+.ml{{color:var(--muted);font-size:12px}} .mv{{font-size:26px;font-weight:650;margin:6px 0}}
+.mu{{font-size:13px;color:var(--muted);margin-left:3px}} .md{{font-weight:600}} .mb{{color:var(--muted);font-size:11px;margin-top:4px}}
+.metric.ok .md{{color:var(--ok)}} .metric.bad .md{{color:var(--bad)}} .metric.flat .md{{color:var(--muted)}}
+ul.findings{{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 18px 14px 34px;list-style:disc}}
+ul.findings li{{margin:5px 0}} .critical{{color:var(--bad);font-weight:600}} .warn{{color:var(--warn)}}
+.bar-row{{display:grid;grid-template-columns:170px 1fr 70px 120px;gap:10px;align-items:center;margin:7px 0}}
+.bar-name{{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.bar-track{{background:#eef0f3;border-radius:4px;height:14px;overflow:hidden}}
+.bar{{height:100%;border-radius:4px}} .bar.up{{background:var(--bad);opacity:.75}} .bar.down{{background:var(--ok);opacity:.75}}
+.bar-val{{text-align:right;font-weight:600}} .bar-num{{color:var(--muted);font-size:11px;text-align:right}}
+table{{border-collapse:collapse;width:100%;background:#fff;font-size:12px;border:1px solid var(--line);border-radius:8px;overflow:hidden}}
+th,td{{border-bottom:1px solid var(--line);padding:7px 10px;text-align:left}}
+th{{background:#f0f2f5;font-weight:600;position:sticky;top:0}} td.num{{text-align:right}}
+.up{{color:var(--bad)}} .down{{color:var(--ok)}} .flat{{color:var(--muted)}}
+tr:hover td{{background:#fafbfc}}
+.details{{margin-top:8px}} summary{{cursor:pointer;color:var(--muted);font-size:12px}}
 </style></head><body>
 <h1>{title}</h1>
-<p>每 step 每 rank 归一 · steps={steps} · ranks {base['ranks']} → {tgt['ranks']} · 完整结论见 prof_compare.md</p>
-{''.join(sections)}</body></html>"""
+<div class="sub">每 step 每 rank 归一 · steps={steps} · ranks {base['ranks']} → {tgt['ranks']} · 完整明细见 prof_compare.md</div>
+{param_card}
+<h2>核心差异</h2>
+<div class="metrics">{metrics}</div>
+<h2>结论</h2>
+<ul class="findings">{finding_items}</ul>
+<h2>按类别聚合的差异 (ms/step/rank)</h2>
+<div class="card">{''.join(bars)}</div>
+<h2>Kernel 差异 Top{top}</h2>
+<table><thead><tr><th>#</th><th>kernel</th><th>类别</th><th>{esc(base['label'])}</th><th>{esc(tgt['label'])}</th><th>Δ</th><th>Δ%</th></tr></thead>
+<tbody>{''.join(krows)}</tbody></table>
+{client_html}
+<details class="details"><summary>逐 rank busy% 差异</summary>
+<table><thead><tr><th>rank</th><th>{esc(base['label'])}</th><th>{esc(tgt['label'])}</th><th>Δ</th></tr></thead>
+<tbody>{''.join(rrows)}</tbody></table></details>
+</body></html>"""
 
 
 def main():
@@ -380,10 +623,11 @@ def main():
     steps = max(1, args.steps)
     base = load_profile(args.base_dir, steps, args.label_base)
     tgt = load_profile(args.target_dir, steps, args.label_target)
+    param_status = compare_params(base["params"], tgt["params"])
     out = args.out or args.target_dir
     os.makedirs(out, exist_ok=True)
 
-    md = render_md(base, tgt, args.top, steps)
+    md = render_md(base, tgt, args.top, steps, param_status)
     md_path = os.path.join(out, "prof_compare.md")
     with open(md_path, "w", encoding="utf-8") as f:
         f.write(md + "\n")
@@ -405,7 +649,7 @@ def main():
 
     html_path = os.path.join(out, "prof_compare.html")
     with open(html_path, "w", encoding="utf-8") as f:
-        f.write(render_html(base, tgt, args.top, steps, md))
+        f.write(render_html(base, tgt, args.top, steps, md, param_status))
 
     print(md)
     print(f"[INFO] 对比报告: {md_path}", file=sys.stderr)
