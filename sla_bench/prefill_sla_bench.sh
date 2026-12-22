@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # ============================================================
-# prefill_sla_bench.sh v6.8 — 可变命中率 prefix 数据集 + 三流程性能测试
+# prefill_sla_bench.sh v6.9 — 可变命中率 prefix 数据集 + 三流程性能测试
 # 每条 trial 统一落 27 列标准指标 (Model/InOut/parallel_config/命中率/np/并发/
 # server 峰值/rate/duration/rps/吞吐×3/TTFT·TPOT·ITL mean|p95|p99/E2E)。
+# v6.9: prefill 显式传 --np-mult M 时按并发扫描, 每档请求数 = 并发 × M
 # v6.8: 三流程清晰分流 + 单文件汇总 all_metrics.tsv (prefill 组在最前, 每组每档都记)
 # ============================================================
 # 数据集: sla_bench/prefix_hit.py (PREFIX_HIT 参数化, input/output len 任意)
 #
-# 三流程 (脚本按 OUTPUT 与 --max-concurrency 自动判定):
-#  ① prefill 单测 (OUTPUT=1) — 绝不给客户端传 --max-concurrency
+# 三流程 (脚本按 OUTPUT、--np-mult 与 --max-concurrency 判定):
+#  ① prefill 单测 (OUTPUT=1) — 默认按请求数扫描, 不限并发
+#     显式传 --np-mult M 时每档 C 限并发 C、发送 C×M 个请求, 降率回测沿用最佳档并发。
 #     rate=inf 扫描求最高吞吐; 传了 SLA 参数时再以 inf_rps 为基准按
 #     --rate-step(0.1) 降率回测, 求出满足 SLA 的最大 rps; 不传则只出峰值。
 #  ② decode 限并发 (OUTPUT>1 且 --max-concurrency 传有限值)
@@ -16,7 +18,7 @@
 #     按 --np-list 逐档测试 (每档以其并发数下压), 默认不做 SLA 约束;
 #     早停接口保留: --sla-stop-ms > 0 时某档 SLA 超标即停止升压。
 #  ③ decode PD 模式 (OUTPUT>1 且 --max-concurrency 未传/inf)
-#     与 ① 完全同逻辑: 只用 --request-rate 限流, 按请求率回测。
+#     忽略 --np-mult, 只用 --request-rate 限流, 按请求率回测。
 #
 # 回测规则 (默认关闭, 需显式传 SLA 参数):
 #   默认只做阶段0 np 饱和扫描, 输出峰值吞吐; 只有传了 --sla-targets /
@@ -37,14 +39,16 @@
 #   bash sla_bench/prefill_sla_bench.sh \
 #        --case '16k,1,80' --case '16k,512,80' \
 #        --np-list '4,8,16,32' --max-concurrency 32 --sla-targets '2|3|4'
+# 示例: prefill 并发 8/16/32/64/128, 请求数 32/64/128/256/512
+#   bash sla_bench/prefill_sla_bench.sh --case '64k,1,90' --np-list '8,16,32,64,128' --np-mult 4
 # case 语法: INPUT,OUTPUT,HIT   INPUT 任意(k/K 后缀), OUTPUT 任意, HIT 0-100(0=冷)
 # 参数: --np-start N      inf 饱和扫描起始请求数 (默认 64)
 #       --np-step F       扫描倍增因子 (默认 2, 即 64→128→256...)
 #       --sat-gain P      继续上打的 rps 增益门槛% (默认 3, 不足即停)
 #       --np-max N        扫描请求数上限 (默认 1024)
 #       --np-list L,N,... 固定扫描列表, 给定则忽略 start/step 自动止
-#                          (decode 限并发时列表元素=并发数 bs)
-#       --np-mult M       decode 限并发时 请求数=并发×M (默认 3; prefill/PD 固定 1)
+#       --np-mult M       正整数。prefill 显式传入或 decode 限并发时, 请求数=并发×M
+#                          此时 np-list/start/max、单点均表示并发。decode 限并发默认 3, PD 忽略
 #       --num-prompts N   固定单点 (等价 --np-list N, 跳过扫描)
 #       --sla-metric M     SLA 指标, ttft/tpot/itl × mean/p95/p99 共 9 种
 #                          (默认 mean_ttft_ms; 传该参数即启用 SLA 回测)
@@ -141,7 +145,7 @@ PCT_VALUES="${METRIC_PERCENTILES:-95,99}"
 declare -a CASES=()
 declare -a PASSTHROUGH=()
 
-usage() { awk '/^# ={10,}/{c++; next} c==1{sub(/^# ?/,""); print} c>1{exit}' "$0"; exit 0; }
+usage() { awk '/^# ={10,}/{c++; next} c==1 || c==2{sub(/^# ?/,""); print} c>2{exit}' "$0"; exit 0; }
 log()  { echo "[INFO]  $(date '+%F %T') $*"; }
 warn() { echo "[WARN]  $(date '+%F %T') $*"; }
 die()  { echo "[ERROR] $(date '+%F %T') $*" >&2; exit "${2:-1}"; }
@@ -175,7 +179,9 @@ while (( $# > 0 )); do
     --health-interval) HEALTH_INTERVAL="$2"; shift 2 ;;
     --rate-step)    RATE_STEP="$2"; shift 2 ;;
     --max-concurrency) MAX_CONC="$2"; mc_args=(); [[ "$MAX_CONC" != "inf" ]] && mc_args=(--max-concurrency "$MAX_CONC"); shift 2 ;;
-    --np-mult)      NP_MULT="$2"; shift 2 ;;
+    --np-mult)
+      [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "--np-mult 必须是正整数"
+      NP_MULT="$2"; shift 2 ;;
     --max-trials)   MAX_TRIALS="$2"; shift 2 ;;
     --verbose)      VERBOSE=1; shift ;;
     --quiet)        VERBOSE=0; shift ;;
@@ -480,15 +486,22 @@ for raw_case in "${CASES[@]}"; do
   decode_mode=0; (( OUT_LEN > 1 )) && decode_mode=1
 
   # ---- 模式分流 (三流程) ----
-  #  1) prefill 单测 (OUTPUT=1):            rate=inf 扫描 + -0.1 步长回测, 绝不传 --max-concurrency
+  #  1) prefill 单测 (OUTPUT=1):            显式传 --np-mult 时按并发扫描, 保留请求率回测
   #  2) decode + --max-concurrency 有限值:  max_concurrency=bs, num_prompts=bs×倍数, 按 np_list 扫描, 不回测
   #  3) decode 不传 --max-concurrency (PD): 直接按请求数, 走 prefill 同样的请求率回测
   conc_ladder=0
   if (( decode_mode == 0 )); then
     CUR_MODE="prefill"
-    # prefill 强制不带 --max-concurrency (即使 CLI 传了也忽略)
+    # 仅显式指定倍率时启用并发阶梯。未传时 np 仍表示总请求数。
+    if [[ -n "$NP_MULT" ]]; then
+      [[ "${NP_LIST:-$NP_START}" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || die "prefill 并发档位必须是正整数"
+      conc_ladder=1
+      for arg in "${PASSTHROUGH[@]}"; do
+        [[ "$arg" != --max-concurrency=* ]] || die "prefill --np-mult 已按档设置并发, 请移除 $arg"
+      done
+    fi
     if [[ "$MAX_CONC" != "inf" ]]; then
-      warn "[prefill] 忽略 --max-concurrency=$MAX_CONC (prefill 只用 --request-rate 限流)"
+      warn "[prefill] 忽略 --max-concurrency=$MAX_CONC (prefill 并发由 --np-mult 和扫描档位决定)"
     fi
     mc_args=(); MC_COL="-"
   elif [[ "$MAX_CONC" != "inf" ]]; then
@@ -498,7 +511,12 @@ for raw_case in "${CASES[@]}"; do
     CUR_MODE="decode-pd"
     mc_args=(); MC_COL="-"
   fi
-  log "== case=$tag L=$IN_LEN O=$OUT_LEN hit=${hit_s}% (cached=$CACHED_LEN) mode=$CUR_MODE max_concurrency=${MAX_CONC}"
+  case_mc="$MAX_CONC"
+  if (( ! decode_mode )); then
+    case_mc=inf
+    (( conc_ladder )) && case_mc=per-step
+  fi
+  log "== case=$tag L=$IN_LEN O=$OUT_LEN hit=${hit_s}% (cached=$CACHED_LEN) mode=$CUR_MODE max_concurrency=$case_mc"
 
   run_trial() { # rate json clog
     local rate=$1 json=$2 clog=$3 rc pid
@@ -566,8 +584,8 @@ for raw_case in "${CASES[@]}"; do
 
   # ---- 阶段0: np 饱和扫描 (rate=inf, 决定请求池 best_np) ----
   # conc_ladder 已在 case 入口按模式判定:
-  #   decode-conc: 每档 C=bs, num_prompts=C×eff_mult
-  #   prefill / decode-pd: num_prompts=np, 不传 --max-concurrency
+  #   prefill 显式指定倍率 / decode-conc: 每档 C=bs, num_prompts=C×eff_mult
+  #   其余模式: num_prompts=np, 不传 --max-concurrency
   eff_mult=1; (( conc_ladder )) && eff_mult="${NP_MULT:-3}"
   # decode 阶梯 SLA 早停阈值 (ms): 默认 0 = 不早停 (本次默认不做 SLA 约束)
   dec_stop_ms=${SLA_STOP_MS:-0}
@@ -586,10 +604,10 @@ for raw_case in "${CASES[@]}"; do
   for np in "${NP_SEQ[@]}"; do
     if (( conc_ladder )); then
       np_eff=$(fmul "$np" "$eff_mult"); MC_ROW="$np"
-      [[ "$MAX_CONC" != "inf" ]] && (( np > MAX_CONC )) && warn "[np-scan] 档=$np 超过 --max-concurrency=$MAX_CONC 上限 (仍按 $np 出压)"
+      (( decode_mode && np > MAX_CONC )) && warn "[np-scan] 档=$np 超过 --max-concurrency=$MAX_CONC 上限 (仍按 $np 出压)"
       mc_args=(--max-concurrency "$np")   # 每档以其并发数 C 下压
     else
-      np_eff="$np"; MC_ROW=""; mc_args=()   # prefill / decode-pd: 绝不传 --max-concurrency
+      np_eff="$np"; MC_ROW=""; mc_args=()
     fi
     NUM_PROMPTS="$np_eff"
     json="${LOG_DIR}/${tag}_inf_c${np}.jsonl"; clog="${LOG_DIR}/${tag}_inf_c${np}.log"
@@ -636,9 +654,12 @@ for raw_case in "${CASES[@]}"; do
   fi
   NUM_PROMPTS="$best_np"
   lad="$best_np"; (( conc_ladder )) && lad=$(( best_np / eff_mult ))
-  MC_ROW=""; (( conc_ladder )) && MC_ROW="$lad"
-  # 恢复全局 mc_args (阶梯循环曾按档覆盖); calib 回退重跑时再按需改回首档
-  mc_args=(); [[ "$MAX_CONC" != "inf" ]] && mc_args=(--max-concurrency "$MAX_CONC")
+  # 回退重跑和 SLA 降率回测均沿用选中档的并发, 与 TSV 记录一致。
+  MC_ROW=""; mc_args=()
+  if (( conc_ladder )); then
+    MC_ROW="$lad"
+    mc_args=(--max-concurrency "$lad")
+  fi
   json="${LOG_DIR}/${tag}_inf.jsonl"; clog="${LOG_DIR}/${tag}_inf.log"
   if [[ -n "$best_rps" && "$best_rps" != "-1" ]]; then
     inf_rps=$best_rps; inf_m=$best_m; inf_dur=$best_dur; inf_done=$best_done; inf_hit=$best_hit
@@ -648,7 +669,6 @@ for raw_case in "${CASES[@]}"; do
     read -r inf_rps inf_m inf_dur inf_done inf_hit <<< "0 0 0 0 0"
   else
     log "[calib] rate=inf np=${NP_SEQ[0]} (扫描全失败, 回退) -> $clog"
-    (( conc_ladder )) && mc_args=(--max-concurrency "${NP_SEQ[0]}")
     if ! run_trial inf "$json" "$clog"; then
       warn "case $tag inf 标定失败, 见 $clog (跳过该 case)"; continue
     fi
@@ -659,8 +679,9 @@ for raw_case in "${CASES[@]}"; do
   INF_JSON="$json"   # 固定 inf 标定的 json, 后续回测循环不得覆盖
   CUR_STAGE="calib"
   # 第 7 参 0 = 不写 all_metrics (该行与 scan 的 best 档完全重复, 只进单点表 bs_scan.tsv)
-  if (( conc_ladder )); then record inf "$inf_rps" "$inf_m" "$inf_dur" "$inf_done" "$inf_hit" 0
-  else                       record "$inf_rps" "$inf_rps" "$inf_m" "$inf_dur" "$inf_done" "$inf_hit" 0; fi
+  calib_rate="$inf_rps"
+  (( decode_mode && conc_ladder )) && calib_rate=inf
+  record "$calib_rate" "$inf_rps" "$inf_m" "$inf_dur" "$inf_done" "$inf_hit" 0
   log "[calib] best_np=$NUM_PROMPTS rps=$inf_rps ${SLA_METRIC}=$inf_m cache_hit=${inf_hit}%"
 
   # ---- decode-conc: 并发阶梯扫描锁定 (不做 SLA 降率回测) ----
