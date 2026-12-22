@@ -78,6 +78,11 @@
 #       --prefill-backtest / --no-prefill-backtest
 #                          OUTPUT=1 时是否默认做请求率回测 (默认开启,
 #                          等价 PREFILL_BACKTEST=1/0)
+#       --repeat-first [N] / --no-repeat-first
+#                          第一组档位值重复测试 N 遍 (省略 N 默认 3, --no-* 恢复 1);
+#                          decode/prefill 都生效, 每遍独立落盘 (_r2/_r3 后缀),
+#                          汇总表每遍各一行, 重复档不参与 --sat-gain 饱和早停
+#                          (等价 REPEAT_FIRST=N/1)
 #       --health-retries N 启动前 /health 探测次数 (默认 6, 每次超时 5s)
 #       --health-interval N 重试间隔秒 (默认 5, 即最多等 30s 等服务就绪)
 #       --max-trials N     单 SLA 档 trial 上限 (默认 24, 仅回测)
@@ -124,6 +129,9 @@ SLA_ENABLE="${SLA_ENABLE:-0}"
 # 默认做请求率降速回测 (默认 1); 两者均可用 --no-* 关闭。
 PREFILL_MAX_CONC="${PREFILL_MAX_CONC:-0}"
 PREFILL_BACKTEST="${PREFILL_BACKTEST:-1}"
+# 第一组档位值重复测试遍数 (默认 1 = 不重复); >1 时同档位连跑 N 遍,
+# 每遍独立落盘 (_r2/_r3 后缀), 汇总表每遍各一行, 用于稳定性/冷热差异验证
+REPEAT_FIRST="${REPEAT_FIRST:-1}"
 # 回测请求池: 0 = 固定并发 (各档 num_prompts 均 = best_np, 跨档/跨机器口径一致,
 #   只有请求率在变); N > 0 = pool = max(best_np, rate × N), 按请求率×时长放大池子
 #   压满 N 秒, 稳态压力更足但各档并发不同 (跨机器对比时口径不统一)。
@@ -197,6 +205,11 @@ while (( $# > 0 )); do
     --no-prefill-backtest)   PREFILL_BACKTEST=0; shift ;;
     --prefill-max-concurrency)     PREFILL_MAX_CONC=1; shift ;;
     --no-prefill-max-concurrency)  PREFILL_MAX_CONC=0; shift ;;
+    --repeat-first)
+      # --repeat-first [N]: 省略 N 时默认 3 遍
+      if [[ "${2:-}" =~ ^[0-9]+$ ]]; then REPEAT_FIRST="$2"; shift 2
+      else REPEAT_FIRST=3; shift; fi ;;
+    --no-repeat-first) REPEAT_FIRST=1; shift ;;
     --backtest-pool-sec) BACKTEST_POOL_SEC="$2"; shift 2 ;;
     --health-retries)  HEALTH_RETRIES="$2"; shift 2 ;;
     --health-interval) HEALTH_INTERVAL="$2"; shift 2 ;;
@@ -634,6 +647,15 @@ for raw_case in "${CASES[@]}"; do
     while (( cur_np <= NP_MAX )); do NP_SEQ+=("$cur_np"); cur_np=$(fmul "$cur_np" "$NP_STEP"); done
     auto_mode=1
   fi
+  # 第一组值重复测试: 同档位连跑 N 遍 (落盘自动加 _r2/_r3, 汇总表每遍各一行)
+  [[ "$REPEAT_FIRST" =~ ^[0-9]+$ ]] && (( REPEAT_FIRST >= 1 )) \
+    || die "--repeat-first 必须是正整数: $REPEAT_FIRST"
+  if (( REPEAT_FIRST > 1 )) && (( ${#NP_SEQ[@]} > 0 )); then
+    _fst="${NP_SEQ[0]}"; _rep=()
+    for ((_ri = 0; _ri < REPEAT_FIRST; _ri++)); do _rep+=("$_fst"); done
+    for ((_ri = 1; _ri < ${#NP_SEQ[@]}; _ri++)); do _rep+=("${NP_SEQ[_ri]}"); done
+    NP_SEQ=("${_rep[@]}")
+  fi
   log "[np-scan] 档位: ${NP_SEQ[*]} (auto=$auto_mode sat_gain=${SAT_GAIN}% conc_ladder=$conc_ladder mult=$eff_mult mode=$CUR_MODE)"
   best_np=""; best_rps="-1"; best_m=""; best_dur=""; best_done=""; best_hit=""; best_c=""; best_json=""; prev_rps=""
   NP_SEQ_DONE=()
@@ -695,7 +717,8 @@ for raw_case in "${CASES[@]}"; do
       last_ok_np=$np_eff; last_ok_rps=$rps; last_ok_m=$mm; last_ok_dur=$dur; last_ok_done=$done_; last_ok_hit=$hitp
       last_ok_json="$json"
     fi
-    if (( auto_mode && DRY_RUN == 0 && np_i > 0 )); then
+    # occ==0 才是新档位; 重复档 (稳定性复测) 不参与饱和早停
+    if (( auto_mode && DRY_RUN == 0 && np_i > 0 && occ == 0 )); then
       if ! "$PYTHON_BIN" -c "import sys; g='${gain}'; sys.exit(0 if g != '-' and float(g) >= float('${SAT_GAIN}') else 1)"; then
         log "[np-scan] rps 增益 ${gain}% < ${SAT_GAIN}% (边际提升), 停止上打"
         break
